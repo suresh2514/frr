@@ -1819,6 +1819,406 @@ def test_show_nexthop_group_rib_brief_json():
     print("r1 show nexthop-group rib zebra json brief ok")
 
 
+def test_nhg_dependency_flag_propagation():
+    "ACTIVE/VALID flags must propagate through the NHG dependency chain"
+    global fatal_error
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    # Skip if previous fatal error condition is raised
+    if fatal_error != "":
+        pytest.skip(fatal_error)
+
+    print("\n\n** Verifying NHG dependency flag propagation")
+    print("******************************************\n")
+
+    # Dependency chain mirroring the PR #18722 [91,93] -> 114 -> 113
+    # example (compact port of the propagation checks in commit 11f7bbf6):
+    #   basic (1.1.1.1 -> r1-eth1, 1.1.1.2 -> r1-eth2)
+    #        <- 2.2.2.1/32 (sharpd)
+    #            <- basic-recursive (recursive via 2.2.2.1)
+    #                 <- 3.3.3.1/32 (sharpd)
+    router.cmd(
+        'vtysh -c "c t" -c "nexthop-group basic" -c "nexthop 1.1.1.1" -c "nexthop 1.1.1.2"'
+    )
+    router.cmd('vtysh -c "c t" -c "nexthop-group basic-recursive" -c "nexthop 2.2.2.1"')
+    router.cmd('vtysh -c "sharp install routes 2.2.2.1 nexthop-group basic 1"')
+    router.cmd(
+        'vtysh -c "sharp install routes 3.3.3.1 nexthop-group basic-recursive 1"'
+    )
+
+    def _routes_installed():
+        output = router.cmd("ip route show")
+        return "2.2.2.1" in output and "3.3.3.1" in output
+
+    _, result = topotest.run_and_expect(_routes_installed, True, count=30, wait=1)
+    assert result, "Failed to install sharp routes 2.2.2.1/32 and 3.3.3.1/32"
+
+    # Keep NHGs around while their interfaces are down so the ACTIVE/VALID
+    # state can be inspected before zebra removes them.
+    router.cmd('vtysh -c "c t" -c "zebra nexthop-group keep 60"')
+
+    pair = ("r1-eth1", "r1-eth2")
+    chain_ips = ("1.1.1.1", "1.1.1.2")
+
+    def _collect_nhg_state():
+        """
+        Parse `show nexthop-group rib` into a table of
+        nhg_id -> {"valid": <bool>, "lines": [<every via line>]},
+        skipping groups on their way to deletion.
+        """
+        state = {}
+        current = None
+        output = router.vtysh_cmd("show nexthop-group rib")
+        for line in output.splitlines():
+            match = re.match(r"ID:\s+(\d+)", line)
+            if match:
+                current = int(match.group(1))
+                state[current] = {"valid": False, "lines": []}
+                continue
+            if current is None:
+                continue
+            if "Time to Deletion" in line:
+                del state[current]
+                current = None
+                continue
+            if "Valid" in line and "ID:" not in line:
+                state[current]["valid"] = True
+            stripped = line.strip()
+            if stripped.startswith("via"):
+                state[current]["lines"].append(stripped)
+        return state
+
+    def _verify_flag_propagation(expect_up):
+        """
+        Validate that the ACTIVE (nexthop) and VALID (nexthop-group) flags
+        were propagated through the whole dependency chain after the pair
+        flapped. Only groups resolved through the chain under test are
+        considered. Returns a list of validation errors (empty when in the
+        expected state).
+        """
+        errors = []
+        state = _collect_nhg_state()
+        if not state:
+            return ["no nexthop-groups to validate yet"]
+        for nhg_id, info in state.items():
+            lines = info["lines"]
+            if not any(ip in line for line in lines for ip in chain_ips):
+                continue
+            referenced = set(
+                iface
+                for iface in ("r1-eth{}".format(i) for i in range(1, 9))
+                if any(iface in line for line in lines)
+            )
+            fully_affected = referenced.issubset(set(pair))
+            for line in lines:
+                if not any(ip in line for ip in chain_ips):
+                    continue
+                if expect_up and "inactive" in line:
+                    errors.append(
+                        "NHG {}: nexthop on flapped-up {} should be active: {}".format(
+                            nhg_id, "/".join(pair), line
+                        )
+                    )
+                elif not expect_up and "inactive" not in line:
+                    errors.append(
+                        "NHG {}: nexthop on flapped-down {} should be inactive: {}".format(
+                            nhg_id, "/".join(pair), line
+                        )
+                    )
+            if fully_affected and expect_up and not info["valid"]:
+                errors.append(
+                    "NHG {}: all its nexthops are on flapped-up {} but it is not Valid".format(
+                        nhg_id, "/".join(pair)
+                    )
+                )
+            elif fully_affected and not expect_up and info["valid"]:
+                errors.append(
+                    "NHG {}: all its nexthops are on flapped-down {} but it still shows Valid".format(
+                        nhg_id, "/".join(pair)
+                    )
+                )
+        return errors
+
+    print("*** Testing NHG flag propagation: {} down ***".format("/".join(pair)))
+    router.cmd("ip link set r1-eth1 down")
+    router.cmd("ip link set r1-eth2 down")
+    sleep(2)
+
+    test_func = functools.partial(_verify_flag_propagation, False)
+    _, errors = topotest.run_and_expect(test_func, [], count=30, wait=1)
+    if errors:
+        logger.error("NHG flag propagation failures with %s down:", "/".join(pair))
+        for error in errors:
+            logger.error("  {}".format(error))
+        assert (
+            False
+        ), "NHG ACTIVE/VALID flags were not propagated with {} down (FRR PR #18722)".format(
+            "/".join(pair)
+        )
+
+    print("*** Testing NHG flag propagation: {} up again ***".format("/".join(pair)))
+    router.cmd("ip link set r1-eth1 up")
+    router.cmd("ip link set r1-eth2 up")
+    sleep(2)
+
+    test_func = functools.partial(_verify_flag_propagation, True)
+    _, errors = topotest.run_and_expect(test_func, [], count=30, wait=1)
+    if errors:
+        logger.error("NHG flag propagation failures with %s back up:", "/".join(pair))
+        for error in errors:
+            logger.error("  {}".format(error))
+        assert (
+            False
+        ), "NHG ACTIVE/VALID flags did not recover with {} back up (FRR PR #18722)".format(
+            "/".join(pair)
+        )
+
+    router.cmd('vtysh -c "sharp remove routes 2.2.2.1 1"')
+    router.cmd('vtysh -c "sharp remove routes 3.3.3.1 1"')
+    router.cmd('vtysh -c "c t" -c "no zebra nexthop-group keep 60"')
+
+
+def test_nhg_route_reinstall_after_kernel_nexthop_del():
+    "Dependent routes must come back after the kernel deletes their NHG"
+    global fatal_error
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    # Skip if previous fatal error condition is raised
+    if fatal_error != "":
+        pytest.skip(fatal_error)
+
+    print("\n\n** Verifying route re-install after kernel nexthop delete")
+    print("******************************************\n")
+
+    # Multipath route so its resolved nexthops land in one kernel NHG.
+    # (Kernel-side port of the `ip nexthop del id` check in PR #18722
+    # commit 11f7bbf6, which used the PR-only
+    # `show nexthop-group rib <id> routes` command.)
+    router.cmd('vtysh -c "c t" -c "ip route 30.1.1.0/24 1.1.1.1"')
+    router.cmd('vtysh -c "c t" -c "ip route 30.1.1.0/24 1.1.1.2"')
+
+    def _route_installed():
+        return "30.1.1.0/24" in router.cmd("ip route show 30.1.1.0/24")
+
+    _, result = topotest.run_and_expect(_route_installed, True, count=30, wait=1)
+    assert result, "Failed to install multipath test route 30.1.1.0/24"
+
+    def _kernel_nhid():
+        output = router.cmd("ip route show 30.1.1.0/24")
+        match = re.search(r"nhid\s+(\d+)", output)
+        return match.group(1) if match else None
+
+    _, nhid = topotest.run_and_expect_type(_kernel_nhid, str, count=30, wait=1)
+    if nhid is None:
+        # Fall back to zebra's view of the id (same value for installed
+        # kernel NHGs).
+        nhid = route_get_nhg_id("30.1.1.0/24")
+    logger.info("Kernel NHG in use by 30.1.1.0/24: id {}".format(nhid))
+
+    pre_kernel = router.cmd("ip route show 30.1.1.0/24")
+    pre_zebra = router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
+
+    # The issue #23295 trigger: the kernel deletes a nexthop group that
+    # zebra routes still point at (flushing those routes); zebra only
+    # learns about the NHG delete via netlink.
+    router.cmd("ip nexthop del id {}".format(nhid))
+
+    def _route_reinstalled():
+        if "30.1.1.0/24" not in router.cmd("ip route show 30.1.1.0/24"):
+            return False
+        zebra_route = json.loads(
+            router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
+        )
+        return zebra_route["30.1.1.0/24"][0].get("fib") is True
+
+    _, result = topotest.run_and_expect(_route_reinstalled, True, count=30, wait=1)
+    if not result:
+        post_kernel = router.cmd("ip route show 30.1.1.0/24")
+        post_zebra = router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
+        assert (
+            False
+        ), "Route 30.1.1.0/24 was not re-installed after kernel deleted its nexthop group {} (FRR PR #18722 / issue #23295)\n--- pre kernel ---\n{}\n--- pre zebra ---\n{}\n--- post kernel ---\n{}\n--- post zebra ---\n{}".format(
+            nhid, pre_kernel, pre_zebra, post_kernel, post_zebra
+        )
+
+    router.cmd('vtysh -c "c t" -c "no ip route 30.1.1.0/24 1.1.1.1"')
+    router.cmd('vtysh -c "c t" -c "no ip route 30.1.1.0/24 1.1.1.2"')
+
+
+def test_nexthop_flush_and_interface_flaps():
+    "Ensure routes survive ip nexthop flush and quick interface flaps"
+    global fatal_error
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    # Skip if previous fatal error condition is raised
+    if fatal_error != "":
+        pytest.skip(fatal_error)
+
+    logger.info("\n\n** Verifying Nexthop Flush and Interface Flaps")
+    logger.info("******************************************\n")
+
+    # Configure NHGs and routes for testing
+    logger.info("=" * 80)
+    logger.info("*** Configuring test routes with specific NHGs ***")
+    logger.info("=" * 80)
+
+    # Configure static routes with direct interface nexthops
+    prefixes = [
+        "20.1.1.0/24",
+        "20.1.3.0/24",
+        "20.1.5.0/24",
+        "20.1.7.0/24",
+        "20.1.9.0/24",
+        "20.1.11.0/24",
+        "20.1.13.0/24",
+    ]
+    interfaces = [
+        "r1-eth1",
+        "r1-eth2",
+        "r1-eth3",
+        "r1-eth4",
+        "r1-eth5",
+        "r1-eth6",
+        "r1-eth7",
+        "r1-eth8",
+    ]
+
+    # Configure routes - each prefix gets 2-8 interfaces based on pattern
+    for i, prefix in enumerate(prefixes):
+        if i < 4:  # First 4 prefixes (1,3,5,7) get 2 interfaces each
+            router.cmd(
+                f'vtysh -c "configure terminal" -c "ip route {prefix} {interfaces[i*2]}" -c "exit"'
+            )
+            router.cmd(
+                f'vtysh -c "configure terminal" -c "ip route {prefix} {interfaces[i*2+1]}" -c "exit"'
+            )
+        elif i == 4:  # 20.1.9.0/24 gets 4 interfaces (eth1-4)
+            for j in range(4):
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "ip route {prefix} {interfaces[j]}" -c "exit"'
+                )
+        elif i == 5:  # 20.1.11.0/24 gets 4 interfaces (eth5-8)
+            for j in range(4, 8):
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "ip route {prefix} {interfaces[j]}" -c "exit"'
+                )
+        else:  # 20.1.13.0/24 gets all 8 interfaces
+            for iface in interfaces:
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "ip route {prefix} {iface}" -c "exit"'
+                )
+
+    # Verify routes are installed
+    def _verify_routes_installed():
+        routes = router.cmd('vtysh -c "show ip route"')
+        for prefix in prefixes:
+            if prefix not in routes:
+                return False
+        return True
+
+    _, result = topotest.run_and_expect(
+        _verify_routes_installed, True, count=30, wait=1
+    )
+    assert result, "Failed to install test routes"
+
+    ## Validate route re-install post ip nexthop flush
+    logger.info("=" * 80)
+    logger.info("*** Validate route re-install post ip nexthop flush ***")
+    logger.info("=" * 80)
+    pre_route = router.cmd("ip route show | wc -l")
+    pre_route6 = router.cmd("ip -6 route show | wc -l")
+
+    post_out = router.cmd("ip next flush")
+
+    def _check_current_route_counts():
+        post_route = router.cmd("ip route show | wc -l")
+        post_route6 = router.cmd("ip -6 route show | wc -l")
+        if post_route != pre_route or post_route6 != pre_route6:
+            return False
+        return True
+
+    result_tuple = topotest.run_and_expect(
+        _check_current_route_counts, True, count=30, wait=1
+    )
+    _, result = result_tuple
+    if not result:
+        post_route = router.cmd("ip route show | wc -l")
+        post_route6 = router.cmd("ip -6 route show | wc -l")
+        assert (
+            False
+        ), "Expected same ipv6 routes(pre-{}: post-{}) and ipv4 route count(pre-{}:post-{}) after nexthop flush".format(
+            pre_route6, post_route6, pre_route, post_route
+        )
+
+    ## Validate route re-install after quick interface flaps of rt1-eth(1-8)
+    logger.info("=" * 80)
+    logger.info(
+        "*** Validate route re-install after quick interface flaps of rt1-eth(1-8) ***"
+    )
+    logger.info("=" * 80)
+    pre_route = router.cmd("ip route show | wc -l")
+    pre_route6 = router.cmd("ip -6 route show | wc -l")
+
+    flap_ifaces = range(1, 9)
+    cmds = [
+        f"ip link set r1-eth{i} down; ip link set r1-eth{i} up" for i in flap_ifaces
+    ]
+    router.cmd(" ; ".join(cmds))
+
+    def _check_current_route_counts_after_flap():
+        post_route = router.cmd("ip route show | wc -l")
+        post_route6 = router.cmd("ip -6 route show | wc -l")
+        if post_route != pre_route or post_route6 != pre_route6:
+            return False
+        return True
+
+    result_tuple = topotest.run_and_expect(
+        _check_current_route_counts_after_flap, True, count=30, wait=1
+    )
+    _, result = result_tuple
+    if not result:
+        post_route = router.cmd("ip route show | wc -l")
+        post_route6 = router.cmd("ip -6 route show | wc -l")
+        assert (
+            False
+        ), "Expected same ipv6 routes(pre-{}: post-{}) and route count(pre-{}:post-{}) after quick interface flaps of rt1-eth(1-8)".format(
+            pre_route6, post_route6, pre_route, post_route
+        )
+
+    # Clean up static routes - remove each route with its interfaces.
+    # (Porting note: upstream commit 11f7bbf6 reassigned `interfaces` to a
+    # range() before this cleanup, which made `no ip route ... <n>` be
+    # configured with bare numbers instead of interface names; the list is
+    # kept intact here instead.)
+    logger.info("*** Cleaning up test static routes ***")
+    for i, prefix in enumerate(prefixes):
+        if i < 4:  # First 4 prefixes (1,3,5,7) with 2 interfaces each
+            router.cmd(
+                f'vtysh -c "configure terminal" -c "no ip route {prefix} {interfaces[i*2]}" -c "exit"'
+            )
+            router.cmd(
+                f'vtysh -c "configure terminal" -c "no ip route {prefix} {interfaces[i*2+1]}" -c "exit"'
+            )
+        elif i == 4:  # 20.1.9.0/24 with interfaces eth1-4
+            for j in range(4):
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "no ip route {prefix} {interfaces[j]}" -c "exit"'
+                )
+        elif i == 5:  # 20.1.11.0/24 with interfaces eth5-8
+            for j in range(4, 8):
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "no ip route {prefix} {interfaces[j]}" -c "exit"'
+                )
+        else:  # 20.1.13.0/24 with all 8 interfaces
+            for iface in interfaces:
+                router.cmd(
+                    f'vtysh -c "configure terminal" -c "no ip route {prefix} {iface}" -c "exit"'
+                )
+
+
 def test_mpls_interfaces():
     global fatal_error
     net = get_topogen().net
