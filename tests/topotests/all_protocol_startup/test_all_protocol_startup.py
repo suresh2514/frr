@@ -2004,30 +2004,41 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
     router.cmd('vtysh -c "c t" -c "ip route 30.1.1.0/24 1.1.1.2"')
 
     def _route_installed():
-        return "30.1.1.0/24" in router.cmd("ip route show 30.1.1.0/24")
+        # Wait for the stable multipath form (both members in the kernel
+        # route) before touching its nexthop group: right after the
+        # configuration zebra installs the route single-nexthop first and
+        # then rewrites it, changing the kernel group id.
+        output = router.cmd("ip route show 30.1.1.0/24")
+        return (
+            "30.1.1.0/24" in output
+            and "via 1.1.1.1" in output
+            and "via 1.1.1.2" in output
+        )
 
     _, result = topotest.run_and_expect(_route_installed, True, count=30, wait=1)
     assert result, "Failed to install multipath test route 30.1.1.0/24"
 
-    def _kernel_nhid():
-        output = router.cmd("ip route show 30.1.1.0/24")
-        match = re.search(r"nhid\s+(\d+)", output)
-        return match.group(1) if match else None
-
-    _, nhid = topotest.run_and_expect_type(_kernel_nhid, str, count=30, wait=1)
-    if nhid is None:
-        # Fall back to zebra's view of the id (same value for installed
-        # kernel NHGs).
-        nhid = route_get_nhg_id("30.1.1.0/24")
-    logger.info("Kernel NHG in use by 30.1.1.0/24: id {}".format(nhid))
-
     pre_kernel = router.cmd("ip route show 30.1.1.0/24")
     pre_zebra = router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
 
-    # The issue #23295 trigger: the kernel deletes a nexthop group that
-    # zebra routes still point at (flushing those routes); zebra only
-    # learns about the NHG delete via netlink.
-    router.cmd("ip nexthop del id {}".format(nhid))
+    # The issue #23295 trigger: the kernel deletes the nexthop GROUP that
+    # the route points at (which also flushes the route itself); zebra
+    # only learns about the NHG delete via netlink. Parse the group id and
+    # delete it in one shell command so the id cannot go stale in between.
+    del_output = router.cmd(
+        'nhid=$(ip route show 30.1.1.0/24 | grep -om1 "nhid [0-9]*" | cut -d" " -f2);'
+        ' echo "deleting kernel nexthop id $nhid";'
+        " ip nexthop del id $nhid 2>&1"
+    )
+    logger.info(del_output)
+    del_errors = [
+        line
+        for line in del_output.splitlines()
+        if "deleting kernel nexthop id" not in line
+    ]
+    assert del_errors == [], "ip nexthop del failed:\n{}\nroute:\n{}".format(
+        del_output, pre_kernel
+    )
 
     def _route_reinstalled():
         if "30.1.1.0/24" not in router.cmd("ip route show 30.1.1.0/24"):
@@ -2035,7 +2046,7 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
         zebra_route = json.loads(
             router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
         )
-        return zebra_route["30.1.1.0/24"][0].get("fib") is True
+        return zebra_route["30.1.1.0/24"][0].get("installed") is True
 
     _, result = topotest.run_and_expect(_route_reinstalled, True, count=30, wait=1)
     if not result:
@@ -2043,8 +2054,8 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
         post_zebra = router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
         assert (
             False
-        ), "Route 30.1.1.0/24 was not re-installed after kernel deleted its nexthop group {} (FRR PR #18722 / issue #23295)\n--- pre kernel ---\n{}\n--- pre zebra ---\n{}\n--- post kernel ---\n{}\n--- post zebra ---\n{}".format(
-            nhid, pre_kernel, pre_zebra, post_kernel, post_zebra
+        ), "Route 30.1.1.0/24 was not re-installed after kernel deleted its nexthop group (FRR PR #18722 / issue #23295)\n--- delete ---\n{}\n--- pre kernel ---\n{}\n--- pre zebra ---\n{}\n--- post kernel ---\n{}\n--- post zebra ---\n{}".format(
+            del_output, pre_kernel, pre_zebra, post_kernel, post_zebra
         )
 
     router.cmd('vtysh -c "c t" -c "no ip route 30.1.1.0/24 1.1.1.1"')
