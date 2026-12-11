@@ -16,8 +16,10 @@ test_bgp_ecmp_topo1.py: Test BGP topology with ECMP (Equal Cost MultiPath).
 import json
 import functools
 import os
+import re
 import sys
 import pytest
+from time import sleep
 
 # Save the Current Working Directory to find configuration files.
 CWD = os.path.dirname(os.path.realpath(__file__))
@@ -439,6 +441,141 @@ def test_nhg_with_interface_flaps_and_nexthop_flush():
     _, res = topotest.run_and_expect(test_func, True, count=10, wait=1)
     assertmsg = "Static routes not properly cleaned up"
     assert res is True, assertmsg
+
+
+def test_nhg_member_sync_on_quick_flaps():
+    """
+    Kernel and zebra must agree on the member count of an eBGP ECMP
+    route's nexthop group across quick interface flaps. Scenario of PR
+    #18722 commit 7a2b912 ("Fix reinstalling singleton NHE's dependents"):
+    after flapping the ECMP links the kernel NHG can end up holding fewer
+    members (e.g. only the ones from one interface) while zebra and bgpd
+    still show the full set for the route.
+    """
+    tgen = get_topogen()
+
+    # Skip if previous fatal error condition is raised
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    prefix = "10.201.0.0/24"
+
+    def _kernel_members():
+        "(kernel nhid, [nexthop member lines]) of the kernel ECMP route"
+        output = router.cmd("ip route show {}".format(prefix))
+        members = [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip().startswith("nexthop via")
+        ]
+        match = re.search(r"nhid\s+(\d+)", output)
+        return (match.group(1) if match else None, members)
+
+    def _zebra_route_state():
+        "(zebra route json dict, active and installed nexthop counts)"
+        output = router.cmd('vtysh -c "show ip route {} json"'.format(prefix))
+        route = json.loads(output).get(prefix, [{}])[0]
+        nexthops = route.get("nexthops", [])
+        active_count = sum(1 for nh in nexthops if nh.get("active"))
+        fib_count = sum(1 for nh in nexthops if nh.get("fib"))
+        return (route, active_count, fib_count)
+
+    # The eBGP ECMP route must be up with at least two kernel members
+    def _ecmp_converged():
+        nhid, members = _kernel_members()
+        return nhid if len(members) >= 2 else None
+
+    _, nhid = topotest.run_and_expect_type(_ecmp_converged, str, count=60, wait=1)
+    assert (
+        nhid is not None
+    ), "{} did not converge into a multipath kernel route with at least 2 nexthop members".format(
+        prefix
+    )
+
+    nhid, kernel_members = _kernel_members()
+    zebra_route, active_count, fib_count = _zebra_route_state()
+    pre_kernel_count = len(kernel_members)
+    pre_active_count = active_count
+    pre_fib_count = fib_count
+    logger.info(
+        "pre-flap: kernel NHG {} has {} members; zebra shows {} active / {} installed nexthops for {}".format(
+            nhid, pre_kernel_count, pre_active_count, pre_fib_count, prefix
+        )
+    )
+    logger.info(
+        "pre-flap kernel route:\n{}".format(
+            router.cmd("ip route show {}".format(prefix))
+        )
+    )
+
+    ifaces = sorted(set(re.findall(r"dev (r1-eth\d+)", "\n".join(kernel_members))))
+    assert len(ifaces) >= 2, (
+        "all ECMP members of {} sit on one interface {}; nothing to race "
+        "(members: {})"
+    ).format(prefix, ifaces, kernel_members)
+
+    # Quick down/up per ECMP interface, repeated a few times to give the
+    # invalid/valid interleave from the PR description a chance to hit.
+    flap_burst = " ; ".join(
+        part
+        for iface in ifaces
+        for part in (
+            "ip link set {} down".format(iface),
+            "ip link set {} up".format(iface),
+        )
+    )
+    for i in range(1, 4):
+        router.cmd(flap_burst)
+        logger.info("flap burst {} over {} sent".format(i, ", ".join(ifaces)))
+        sleep(1)
+
+    def _members_recovered():
+        _, members = _kernel_members()
+        if len(members) != pre_kernel_count:
+            return False
+        _, active, fib = _zebra_route_state()
+        if active != pre_active_count or fib != pre_fib_count:
+            return False
+        return True
+
+    _, result = topotest.run_and_expect(_members_recovered, True, count=60, wait=1)
+    if not result:
+        post_nhid, post_members = _kernel_members()
+        post_zebra_route, post_active, post_fib = _zebra_route_state()
+        msg = (
+            "Kernel and zebra disagree on the members of the eBGP ECMP route {} "
+            "after quick interface flaps (FRR PR #18722 commit 7a2b912 / issue #23295):\n"
+            "pre-flap:  kernel members {}, zebra {} active / {} installed nexthops\n"
+            "post-flap: kernel members {}, zebra {} active / {} installed nexthops".format(
+                prefix,
+                pre_kernel_count,
+                pre_active_count,
+                pre_fib_count,
+                len(post_members),
+                post_active,
+                post_fib,
+            )
+        )
+        msg += "\n--- kernel route ---\n{}".format(
+            router.cmd("ip route show {}".format(prefix))
+        )
+        if post_nhid:
+            msg += "\n--- kernel nexthop group ---\n{}".format(
+                router.cmd("ip nexthop show id {}".format(post_nhid))
+            )
+        msg += "\n--- zebra route ---\n{}".format(
+            router.cmd('vtysh -c "show ip route {} json"'.format(prefix))
+        )
+        if str(post_zebra_route.get("nexthopGroupId", "")).isdigit():
+            msg += "\n--- zebra nexthop-group rib ---\n{}".format(
+                router.cmd(
+                    'vtysh -c "show nexthop-group rib {}"'.format(
+                        post_zebra_route["nexthopGroupId"]
+                    )
+                )
+            )
+        assert False, msg
 
 
 if __name__ == "__main__":
