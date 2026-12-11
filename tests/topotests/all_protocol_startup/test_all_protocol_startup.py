@@ -2039,6 +2039,8 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
     assert del_errors == [], "ip nexthop del failed:\n{}\nroute:\n{}".format(
         del_output, pre_kernel
     )
+    match = re.search(r"deleting kernel nexthop id (\d+)", del_output)
+    nhid = match.group(1) if match else None
 
     def _route_reinstalled():
         if "30.1.1.0/24" not in router.cmd("ip route show 30.1.1.0/24"):
@@ -2052,10 +2054,11 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
     if not result:
         post_kernel = router.cmd("ip route show 30.1.1.0/24")
         post_zebra = router.cmd('vtysh -c "show ip route 30.1.1.0/24 json"')
+        post_nhg = router.cmd("ip nexthop show id {}".format(nhid)) if nhid else "n/a"
         assert (
             False
-        ), "Route 30.1.1.0/24 was not re-installed after kernel deleted its nexthop group (FRR PR #18722 / issue #23295)\n--- delete ---\n{}\n--- pre kernel ---\n{}\n--- pre zebra ---\n{}\n--- post kernel ---\n{}\n--- post zebra ---\n{}".format(
-            del_output, pre_kernel, pre_zebra, post_kernel, post_zebra
+        ), "Route 30.1.1.0/24 was not re-installed after kernel deleted its nexthop group (FRR PR #18722 / issue #23295)\n--- delete ---\n{}\n--- pre kernel ---\n{}\n--- pre zebra ---\n{}\n--- post kernel ---\n{}\n--- post nexthop ---\n{}\n--- post zebra ---\n{}".format(
+            del_output, pre_kernel, pre_zebra, post_kernel, post_nhg, post_zebra
         )
 
     router.cmd('vtysh -c "c t" -c "no ip route 30.1.1.0/24 1.1.1.1"')
