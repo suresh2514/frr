@@ -48,6 +48,30 @@ member-shrink variant (kernel group holding fewer members than zebra) is
 NOT covered here; see the all_protocol_startup / bgp_ecmp_topo1 flap tests
 for that.
 
+## Confirming the reproduced state live
+
+With `--pause-at-end` (or an nsenter into r1's namespace), the reproduced
+state is three commands:
+
+```bash
+vtysh -c 'show ip route 10.88.8.0/24'          # zebra HAS the route: B>* … (36), Installed, 2 fib nexthops
+vtysh -c 'show bgp ipv4 unicast 10.88.8.0/24'  # bgpd HAS it: 2 paths, valid, external, multipath, best
+ip route show 10.88.8.0/24                     # kernel does NOT (empty)
+```
+
+`show bgp nexthop` completes the picture: the victims' gateways are listed
+and `valid` (that command shows bgpd's gateway cache, never routes).
+Everything *around* the routes was repaired — `ip nexthop show` lists the
+groups re-created with `proto zebra`, and all NHT registrations were
+re-validated to bgpd at trigger time.  The single missing action is the
+FIB re-write of the routes themselves.  Precise bug statement:
+
+> zebra/bgpd have the routes (installed, `fib` nexthops, valid nexthop
+> cache) and the kernel lost them when their nexthop group was deleted,
+> but the routes are never re-written to the kernel: the kernel-side
+> flush is invisible to the RIB (no nexthop→route back-walk), so the
+> entries sit forever marked installed while the FIB has nothing.
+
 ## Run
 
 ```
