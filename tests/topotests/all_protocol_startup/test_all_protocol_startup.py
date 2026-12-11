@@ -2178,7 +2178,19 @@ def _log_kernel_route_counts(router):
     return pre_route, pre_route6
 
 
+def _expected_kernel_v4_routes():
+    "The zebra.conf singleton static routes plus the NHG test routes"
+    return ["1.1.1.{}".format(i) for i in range(1, 9)] + NHG_TEST_PREFIXES
+
+
+def _missing_kernel_v4_routes(router):
+    output = router.cmd("ip route show")
+    return [route for route in _expected_kernel_v4_routes() if route not in output]
+
+
 def _check_route_counts_recovered(router, pre_route, pre_route6):
+    if _missing_kernel_v4_routes(router):
+        return False
     post_route = router.cmd("ip route show | wc -l")
     post_route6 = router.cmd("ip -6 route show | wc -l")
     if post_route != pre_route or post_route6 != pre_route6:
@@ -2188,6 +2200,7 @@ def _check_route_counts_recovered(router, pre_route, pre_route6):
 
 def _assert_route_counts_recovered(router, pre_route, pre_route6, what):
     "Dump the post-event kernel tables and fail with a count comparison"
+    missing = _missing_kernel_v4_routes(router)
     post_route = router.cmd("ip route show | wc -l")
     post_route6 = router.cmd("ip -6 route show | wc -l")
     msg = "Expected same ipv6 routes(pre-{}: post-{}) and ipv4 route count(pre-{}:post-{}) after {}".format(
@@ -2197,6 +2210,8 @@ def _assert_route_counts_recovered(router, pre_route, pre_route6, what):
         post_route.strip(),
         what,
     )
+    if missing:
+        msg += "\n--- missing expected kernel routes ---\n{}".format("\n".join(missing))
     msg += "\n--- post kernel ipv4 routes ---\n{}".format(router.cmd("ip route show"))
     msg += "\n--- post kernel ipv6 routes ---\n{}".format(
         router.cmd("ip -6 route show")
