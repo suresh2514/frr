@@ -2065,47 +2065,33 @@ def test_nhg_route_reinstall_after_kernel_nexthop_del():
     router.cmd('vtysh -c "c t" -c "no ip route 30.1.1.0/24 1.1.1.2"')
 
 
-def test_nexthop_flush_and_interface_flaps():
-    "Ensure routes survive ip nexthop flush and quick interface flaps"
-    global fatal_error
-    tgen = get_topogen()
-    router = tgen.gears["r1"]
+NHG_TEST_PREFIXES = [
+    "20.1.1.0/24",
+    "20.1.3.0/24",
+    "20.1.5.0/24",
+    "20.1.7.0/24",
+    "20.1.9.0/24",
+    "20.1.11.0/24",
+    "20.1.13.0/24",
+]
+NHG_TEST_INTERFACES = [
+    "r1-eth1",
+    "r1-eth2",
+    "r1-eth3",
+    "r1-eth4",
+    "r1-eth5",
+    "r1-eth6",
+    "r1-eth7",
+    "r1-eth8",
+]
 
-    # Skip if previous fatal error condition is raised
-    if fatal_error != "":
-        pytest.skip(fatal_error)
 
-    logger.info("\n\n** Verifying Nexthop Flush and Interface Flaps")
-    logger.info("******************************************\n")
-
-    # Configure NHGs and routes for testing
-    logger.info("=" * 80)
-    logger.info("*** Configuring test routes with specific NHGs ***")
-    logger.info("=" * 80)
-
-    # Configure static routes with direct interface nexthops
-    prefixes = [
-        "20.1.1.0/24",
-        "20.1.3.0/24",
-        "20.1.5.0/24",
-        "20.1.7.0/24",
-        "20.1.9.0/24",
-        "20.1.11.0/24",
-        "20.1.13.0/24",
-    ]
-    interfaces = [
-        "r1-eth1",
-        "r1-eth2",
-        "r1-eth3",
-        "r1-eth4",
-        "r1-eth5",
-        "r1-eth6",
-        "r1-eth7",
-        "r1-eth8",
-    ]
+def _config_nhg_test_routes(router):
+    "Configure static NHG test routes over r1-eth1..r1-eth8"
+    interfaces = NHG_TEST_INTERFACES
 
     # Configure routes - each prefix gets 2-8 interfaces based on pattern
-    for i, prefix in enumerate(prefixes):
+    for i, prefix in enumerate(NHG_TEST_PREFIXES):
         if i < 4:  # First 4 prefixes (1,3,5,7) get 2 interfaces each
             router.cmd(
                 f'vtysh -c "configure terminal" -c "ip route {prefix} {interfaces[i*2]}" -c "exit"'
@@ -2129,90 +2115,15 @@ def test_nexthop_flush_and_interface_flaps():
                     f'vtysh -c "configure terminal" -c "ip route {prefix} {iface}" -c "exit"'
                 )
 
-    # Verify routes are installed
-    def _verify_routes_installed():
-        routes = router.cmd('vtysh -c "show ip route"')
-        for prefix in prefixes:
-            if prefix not in routes:
-                return False
-        return True
 
-    _, result = topotest.run_and_expect(
-        _verify_routes_installed, True, count=30, wait=1
-    )
-    assert result, "Failed to install test routes"
+def _unconfig_nhg_test_routes(router):
+    "Remove the static NHG test routes"
+    interfaces = NHG_TEST_INTERFACES
 
-    ## Validate route re-install post ip nexthop flush
-    logger.info("=" * 80)
-    logger.info("*** Validate route re-install post ip nexthop flush ***")
-    logger.info("=" * 80)
-    pre_route = router.cmd("ip route show | wc -l")
-    pre_route6 = router.cmd("ip -6 route show | wc -l")
-
-    post_out = router.cmd("ip next flush")
-
-    def _check_current_route_counts():
-        post_route = router.cmd("ip route show | wc -l")
-        post_route6 = router.cmd("ip -6 route show | wc -l")
-        if post_route != pre_route or post_route6 != pre_route6:
-            return False
-        return True
-
-    result_tuple = topotest.run_and_expect(
-        _check_current_route_counts, True, count=30, wait=1
-    )
-    _, result = result_tuple
-    if not result:
-        post_route = router.cmd("ip route show | wc -l")
-        post_route6 = router.cmd("ip -6 route show | wc -l")
-        assert (
-            False
-        ), "Expected same ipv6 routes(pre-{}: post-{}) and ipv4 route count(pre-{}:post-{}) after nexthop flush".format(
-            pre_route6, post_route6, pre_route, post_route
-        )
-
-    ## Validate route re-install after quick interface flaps of rt1-eth(1-8)
-    logger.info("=" * 80)
-    logger.info(
-        "*** Validate route re-install after quick interface flaps of rt1-eth(1-8) ***"
-    )
-    logger.info("=" * 80)
-    pre_route = router.cmd("ip route show | wc -l")
-    pre_route6 = router.cmd("ip -6 route show | wc -l")
-
-    flap_ifaces = range(1, 9)
-    cmds = [
-        f"ip link set r1-eth{i} down; ip link set r1-eth{i} up" for i in flap_ifaces
-    ]
-    router.cmd(" ; ".join(cmds))
-
-    def _check_current_route_counts_after_flap():
-        post_route = router.cmd("ip route show | wc -l")
-        post_route6 = router.cmd("ip -6 route show | wc -l")
-        if post_route != pre_route or post_route6 != pre_route6:
-            return False
-        return True
-
-    result_tuple = topotest.run_and_expect(
-        _check_current_route_counts_after_flap, True, count=30, wait=1
-    )
-    _, result = result_tuple
-    if not result:
-        post_route = router.cmd("ip route show | wc -l")
-        post_route6 = router.cmd("ip -6 route show | wc -l")
-        assert (
-            False
-        ), "Expected same ipv6 routes(pre-{}: post-{}) and route count(pre-{}:post-{}) after quick interface flaps of rt1-eth(1-8)".format(
-            pre_route6, post_route6, pre_route, post_route
-        )
-
-    # Clean up static routes - remove each route with its interfaces.
-    # (Porting note: upstream commit 11f7bbf6 reassigned `interfaces` to a
-    # range() before this cleanup, which made `no ip route ... <n>` be
-    # configured with bare numbers instead of interface names; the list is
-    # kept intact here instead.)
-    logger.info("*** Cleaning up test static routes ***")
-    for i, prefix in enumerate(prefixes):
+    # Porting note: upstream commit 11f7bbf6 reassigned `interfaces` to a
+    # range() before this cleanup, configuring `no ip route ... <n>` with
+    # bare numbers instead of interface names; keeping the list intact.
+    for i, prefix in enumerate(NHG_TEST_PREFIXES):
         if i < 4:  # First 4 prefixes (1,3,5,7) with 2 interfaces each
             router.cmd(
                 f'vtysh -c "configure terminal" -c "no ip route {prefix} {interfaces[i*2]}" -c "exit"'
@@ -2235,6 +2146,144 @@ def test_nexthop_flush_and_interface_flaps():
                 router.cmd(
                     f'vtysh -c "configure terminal" -c "no ip route {prefix} {iface}" -c "exit"'
                 )
+
+
+def _verify_nhg_test_routes_installed(router):
+    "Wait until all NHG test routes show up in the RIB"
+
+    def _verify_routes_installed():
+        routes = router.cmd('vtysh -c "show ip route"')
+        for prefix in NHG_TEST_PREFIXES:
+            if prefix not in routes:
+                return False
+        return True
+
+    _, result = topotest.run_and_expect(
+        _verify_routes_installed, True, count=30, wait=1
+    )
+    assert result, "Failed to install test routes"
+
+
+def _log_kernel_route_counts(router):
+    pre_route = router.cmd("ip route show | wc -l")
+    pre_route6 = router.cmd("ip -6 route show | wc -l")
+    logger.info(
+        "pre-event kernel routes (v4 {}, v6 {}):\n{}\n{}".format(
+            pre_route.strip(),
+            pre_route6.strip(),
+            router.cmd("ip route show"),
+            router.cmd("ip -6 route show"),
+        )
+    )
+    return pre_route, pre_route6
+
+
+def _check_route_counts_recovered(router, pre_route, pre_route6):
+    post_route = router.cmd("ip route show | wc -l")
+    post_route6 = router.cmd("ip -6 route show | wc -l")
+    if post_route != pre_route or post_route6 != pre_route6:
+        return False
+    return True
+
+
+def _assert_route_counts_recovered(router, pre_route, pre_route6, what):
+    "Dump the post-event kernel tables and fail with a count comparison"
+    post_route = router.cmd("ip route show | wc -l")
+    post_route6 = router.cmd("ip -6 route show | wc -l")
+    msg = "Expected same ipv6 routes(pre-{}: post-{}) and ipv4 route count(pre-{}:post-{}) after {}".format(
+        pre_route6.strip(),
+        post_route6.strip(),
+        pre_route.strip(),
+        post_route.strip(),
+        what,
+    )
+    msg += "\n--- post kernel ipv4 routes ---\n{}".format(router.cmd("ip route show"))
+    msg += "\n--- post kernel ipv6 routes ---\n{}".format(
+        router.cmd("ip -6 route show")
+    )
+    assert False, msg
+
+
+def test_nexthop_flush():
+    "Ensure routes survive an ip nexthop flush"
+    global fatal_error
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    # Skip if previous fatal error condition is raised
+    if fatal_error != "":
+        pytest.skip(fatal_error)
+
+    logger.info("\n\n** Verifying Nexthop Flush")
+    logger.info("******************************************\n")
+
+    logger.info("=" * 80)
+    logger.info("*** Configuring test routes with specific NHGs ***")
+    logger.info("=" * 80)
+    _config_nhg_test_routes(router)
+    _verify_nhg_test_routes_installed(router)
+
+    ## Validate route re-install post ip nexthop flush
+    logger.info("=" * 80)
+    logger.info("*** Validate route re-install post ip nexthop flush ***")
+    logger.info("=" * 80)
+    pre_route, pre_route6 = _log_kernel_route_counts(router)
+
+    router.cmd("ip next flush")
+
+    test_func = functools.partial(
+        _check_route_counts_recovered, router, pre_route, pre_route6
+    )
+    _, result = topotest.run_and_expect(test_func, True, count=30, wait=1)
+    if not result:
+        _assert_route_counts_recovered(router, pre_route, pre_route6, "nexthop flush")
+
+    _unconfig_nhg_test_routes(router)
+
+
+def test_quick_interface_flaps():
+    "Ensure routes survive quick down/up flaps of r1-eth(1-8)"
+    global fatal_error
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    # Skip if previous fatal error condition is raised
+    if fatal_error != "":
+        pytest.skip(fatal_error)
+
+    logger.info("\n\n** Verifying Interface Flaps")
+    logger.info("******************************************\n")
+
+    logger.info("=" * 80)
+    logger.info("*** Configuring test routes with specific NHGs ***")
+    logger.info("=" * 80)
+    _config_nhg_test_routes(router)
+    _verify_nhg_test_routes_installed(router)
+
+    ## Validate route re-install after quick interface flaps of rt1-eth(1-8)
+    logger.info("=" * 80)
+    logger.info(
+        "*** Validate route re-install after quick interface flaps of rt1-eth(1-8) ***"
+    )
+    logger.info("=" * 80)
+    pre_route, pre_route6 = _log_kernel_route_counts(router)
+
+    flap_ifaces = range(1, 9)
+    cmds = [
+        f"ip link set r1-eth{i} down; ip link set r1-eth{i} up" for i in flap_ifaces
+    ]
+    router.cmd(" ; ".join(cmds))
+
+    test_func = functools.partial(
+        _check_route_counts_recovered, router, pre_route, pre_route6
+    )
+    _, result = topotest.run_and_expect(test_func, True, count=30, wait=1)
+    if not result:
+        _assert_route_counts_recovered(
+            router, pre_route, pre_route6, "quick interface flaps of rt1-eth(1-8)"
+        )
+
+    _unconfig_nhg_test_routes(router)
 
 
 def test_mpls_interfaces():
