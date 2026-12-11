@@ -113,7 +113,10 @@ def setup_module(module):
             # Only test LDPd if it's installed and Kernel >= 4.5
             net["r{}".format(i)].loadConf("ldpd", "{}/r{}/ldpd.conf".format(thisDir, i))
         net["r{}".format(i)].loadConf("sharpd")
-        net["r{}".format(i)].loadConf("nhrpd", "{}/r{}/nhrpd.conf".format(thisDir, i))
+        if net["r{}".format(i)].daemon_available("nhrpd"):
+            net["r{}".format(i)].loadConf(
+                "nhrpd", "{}/r{}/nhrpd.conf".format(thisDir, i)
+            )
         net["r{}".format(i)].loadConf("babeld", "{}/r{}/babeld.conf".format(thisDir, i))
         net["r{}".format(i)].loadConf("pbrd", "{}/r{}/pbrd.conf".format(thisDir, i))
         tgen.gears["r{}".format(i)].start()
@@ -264,13 +267,14 @@ def test_error_messages_daemons():
                 error_logs += "r{} LDPd StdErr Output:\n".format(i)
                 error_logs += log
 
-        log = net["r1"].getStdErr("nhrpd")
-        # NHRPD shows YANG model not embedded messages
-        # Ignore these
-        log = re.sub(r".*YANG model.*not embedded.*", "", log).rstrip()
-        if log:
-            error_logs += "r{} NHRPd StdErr Output:\n".format(i)
-            error_logs += log
+        if net["r{}".format(i)].daemon_available("nhrpd"):
+            log = net["r1"].getStdErr("nhrpd")
+            # NHRPD shows YANG model not embedded messages
+            # Ignore these
+            log = re.sub(r".*YANG model.*not embedded.*", "", log).rstrip()
+            if log:
+                error_logs += "r{} NHRPd StdErr Output:\n".format(i)
+                error_logs += log
 
         log = net["r1"].getStdErr("babeld")
         if log:
@@ -2519,9 +2523,10 @@ def test_shutdown_check_stderr():
     if log:
         print("\nBGPd StdErr Log:\n" + log)
 
-    log = net["r1"].getStdErr("nhrpd")
-    if log:
-        print("\nNHRPd StdErr Log:\n" + log)
+    if net["r1"].daemon_available("nhrpd"):
+        log = net["r1"].getStdErr("nhrpd")
+        if log:
+            print("\nNHRPd StdErr Log:\n" + log)
 
     log = net["r1"].getStdErr("pbrd")
     if log:
